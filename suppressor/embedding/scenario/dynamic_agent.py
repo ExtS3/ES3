@@ -42,11 +42,63 @@ def _bootstrap_actions(preferred_target_url: str) -> list[dict]:
         {"action": "collect_storage_events", "target": preferred_target_url, "input": {}},
         {"action": "collect_timer_events", "target": preferred_target_url, "input": {}},
         {"action": "collect_network_requests", "target": preferred_target_url, "input": {}},
-        {"action": "cleanup_harness", "target": "mock_or_localhost_only", "input": {}},
+        # cleanup_harness used to be the last bootstrap step. It closed the browser before the
+        # LLM loop could act, so it now runs once at the end of run_llm_dynamic_analysis_agent.
     ]
 
 
+_TRUTHY = {"1", "true", "yes", "y", "on"}
+_CLEANUP_ACTION = {"action": "cleanup_harness", "target": "mock_or_localhost_only", "input": {}}
+
+
+def _llm_loop_enabled(enable_llm: bool | None) -> bool:
+    """Decide whether the scenario-driven LLM loop runs after the fixed bootstrap.
+
+    Explicit argument wins. Otherwise DYNAMIC_AGENT_LLM_AFTER_BOOTSTRAP, and if that is unset,
+    ENABLE_REAL_LLM_CALL (documented in .env.example but previously never read).
+    """
+    if enable_llm is not None:
+        return bool(enable_llm)
+    explicit = os.getenv("DYNAMIC_AGENT_LLM_AFTER_BOOTSTRAP")
+    if explicit is not None and explicit.strip():
+        return explicit.strip().lower() in _TRUTHY
+    return str(os.getenv("ENABLE_REAL_LLM_CALL", "false")).strip().lower() in _TRUTHY
+
+
 def run_llm_dynamic_analysis_agent(
+    vector_fingerprint: dict,
+    selected_match: dict,
+    scenario_doc: str,
+    execute_action,
+    max_rounds: int = DEFAULT_MAX_DYNAMIC_ROUNDS,
+    enable_llm: bool | None = None,
+    preferred_target_url: str | None = None,
+) -> dict:
+    history: list[dict] = []
+    try:
+        result = _run_agent(
+            history=history,
+            vector_fingerprint=vector_fingerprint,
+            selected_match=selected_match,
+            scenario_doc=scenario_doc,
+            execute_action=execute_action,
+            max_rounds=max_rounds,
+            enable_llm=enable_llm,
+            preferred_target_url=preferred_target_url,
+        )
+    finally:
+        # Always release the browser once per scenario, whichever path returned (or raised).
+        if isinstance(preferred_target_url, str) and preferred_target_url:
+            try:
+                obs = execute_action(dict(_CLEANUP_ACTION))
+                history.append(normalize_action_observation(dict(_CLEANUP_ACTION), obs))
+            except Exception as exc:  # cleanup must never mask the real result
+                print(f"[dynamic_agent] cleanup_harness failed: {exc}", flush=True)
+    return result
+
+
+def _run_agent(
+    history: list[dict],
     vector_fingerprint: dict,
     selected_match: dict,
     scenario_doc: str,
@@ -65,7 +117,6 @@ def run_llm_dynamic_analysis_agent(
         f"running_loop={diag['running_loop']} loop_id={diag['loop_id']}",
         flush=True,
     )
-    history: list[dict] = []
     final_assessment = _default_final_assessment()
     notes: list[str] = []
     dynamic_timeout_sec = int(os.getenv("DYNAMIC_ANALYSIS_TIMEOUT_SEC", "60"))
@@ -136,14 +187,7 @@ def run_llm_dynamic_analysis_agent(
                     "error": f"extension_not_loaded: {load_error}",
                     "notes": notes,
                 }
-        run_llm_after_bootstrap = str(os.getenv("DYNAMIC_AGENT_LLM_AFTER_BOOTSTRAP", "false")).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "y",
-            "on",
-        }
-        if not run_llm_after_bootstrap and enable_llm is not True:
+        if not _llm_loop_enabled(enable_llm):
             return {
                 "status": "ok",
                 "selected_match": selected_match,
@@ -174,26 +218,39 @@ def run_llm_dynamic_analysis_agent(
         )
         print("[prompt_mode] mode=ollama_compact", flush=True)
 
-        llm_action = call_llm(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt},
-            ],
-            enable_real_call=enable_llm,
-        )
-
-        if isinstance(llm_action, dict) and llm_action.get("parse_error"):
-            repair_prompt = build_repair_prompt_for_invalid_json(
-                raw_text=str(llm_action.get("raw_text", "")),
-                parse_error=str(llm_action.get("parse_error", "")),
-            )
+        try:
             llm_action = call_llm(
                 [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": repair_prompt},
+                    {"role": "user", "content": prompt},
                 ],
                 enable_real_call=enable_llm,
             )
+
+            if isinstance(llm_action, dict) and llm_action.get("parse_error"):
+                repair_prompt = build_repair_prompt_for_invalid_json(
+                    raw_text=str(llm_action.get("raw_text", "")),
+                    parse_error=str(llm_action.get("parse_error", "")),
+                )
+                llm_action = call_llm(
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": repair_prompt},
+                    ],
+                    enable_real_call=enable_llm,
+                )
+        except RuntimeError as exc:
+            # Ollama unreachable / timeout: keep the bootstrap observations instead of
+            # failing the whole scenario.
+            return {
+                "status": "partial_error",
+                "selected_match": selected_match,
+                "actions_executed": history,
+                "final_assessment": final_assessment,
+                "error_type": "LLMUnavailable",
+                "error": str(exc),
+                "notes": notes + [f"llm call failed at round {round_idx}; bootstrap observations kept"],
+            }
 
         valid, reason = validate_agent_action(llm_action)
         if not valid:

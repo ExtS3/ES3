@@ -211,10 +211,17 @@ def _extract_scenario_sections(scenario_doc: str) -> dict:
     if not text.strip():
         return {"summary": ""}
 
+    # Order matters: the first matching key wins, so specific headings come first.
+    # Headings follow embedding/scenario_docs/*.md ("## 1. Purpose", "## 3. Expected Flows", ...).
+    # Purpose / Matched Static Pattern / Expected Flows are the only scenario-specific
+    # sections; the old map missed all three, so every scenario looked the same to the LLM.
     key_map = {
-        "goal": ["goal", "목적", "overview"],
-        "required_evidence": ["required evidence", "evidence", "탐지 근거"],
-        "allowed_actions": ["allowed actions", "actions"],
+        "_forbidden_actions": ["forbidden action"],  # dropped below; must not merge into allowed_actions
+        "goal": ["purpose", "goal", "목적", "overview"],
+        "matched_static_pattern": ["matched static pattern", "static pattern"],
+        "expected_flows": ["expected flow"],
+        "required_evidence": ["required evidence", "evidence to collect", "evidence", "탐지 근거"],
+        "allowed_actions": ["allowed dynamic actions", "allowed actions"],
         "stop_condition": ["stop condition", "success criteria"],
         "safety_notes": ["safety notes", "안전"],
     }
@@ -236,8 +243,24 @@ def _extract_scenario_sections(scenario_doc: str) -> dict:
             section_lines[current_key].append(line)
 
     extracted = {
-        k: "\n".join(v).strip()[:1200] for k, v in section_lines.items() if "\n".join(v).strip()
+        k: "\n".join(v).strip()[:1200]
+        for k, v in section_lines.items()
+        if "\n".join(v).strip() and not k.startswith("_")
     }
+
+    # Docs list actions the harness schema rejects (collect_tab_events, collect_console_hooks,
+    # seed_dummy_cookie_store, ...). If the LLM copies one, validate_agent_action fails and the
+    # whole scenario ends as "error", so only pass along actions the schema accepts.
+    if "allowed_actions" in extracted:
+        schema_allowed = set(get_allowed_actions())
+        kept = [
+            ln for ln in extracted["allowed_actions"].splitlines()
+            if ln.strip().lstrip("-* ").strip("` ") in schema_allowed
+        ]
+        if kept:
+            extracted["allowed_actions"] = "\n".join(kept)
+        else:
+            extracted.pop("allowed_actions")
 
     if extracted:
         return extracted
