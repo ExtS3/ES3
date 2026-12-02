@@ -63,10 +63,10 @@ def is_safe_target_url(url: str) -> bool:
 
 
 # Non-loopback traffic is sent to this proxy; nothing listens there, so it fails.
-_DEAD_PROXY_ARGS = [
-    f"--proxy-server={os.getenv('DYNAMIC_HARNESS_BLOCK_PROXY', 'http://127.0.0.1:9')}",
-    "--proxy-bypass-list=localhost;127.0.0.1",
-]
+def _dead_proxy_args() -> list[str]:
+    # Read at launch time so a value loaded from .env after import still applies.
+    proxy = os.getenv("DYNAMIC_HARNESS_BLOCK_PROXY", "").strip() or "http://127.0.0.1:9"
+    return [f"--proxy-server={proxy}", "--proxy-bypass-list=localhost;127.0.0.1"]
 
 
 def _needs_no_sandbox() -> bool:
@@ -1394,7 +1394,7 @@ class PlaywrightDynamicHarness:
             # host-resolver-rules only covers hostnames: a sample connecting to a raw IP
             # (fetch/WebSocket from the page or the extension service worker) still went out.
             # Send everything except loopback to a closed local port so it fails instead.
-            *_DEAD_PROXY_ARGS,
+            *_dead_proxy_args(),
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-domain-reliability",

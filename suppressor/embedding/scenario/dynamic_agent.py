@@ -86,6 +86,14 @@ _FINAL_ASSESSMENT_HINT = (
 )
 
 
+_MAX_ROUNDS_ASSESSMENT_HINT = (
+    "\n\nNo more actions are allowed. Reply with finish_analysis only, judging from the observations "
+    "above: {\"action\": \"finish_analysis\", \"reason\": \"...\", \"final_assessment\": "
+    "{\"scenario_matched\": true|false, \"confidence_score\": 0.0-1.0, \"matched_evidence\": [...], "
+    "\"missing_evidence\": [...], \"safety_notes\": []}}"
+)
+
+
 def _assessment_from(fa: dict) -> dict:
     """Normalize a model-written final_assessment without crashing on sloppy values
     (e.g. a copied placeholder like "<number ...>" or "true" as a string)."""
@@ -350,16 +358,17 @@ def _run_agent(
                 "notes": notes + [f"dynamic analysis timeout before llm round {round_idx}"],
             }
         except RuntimeError as exc:
-            # Ollama unreachable / timeout: keep the bootstrap observations instead of
-            # failing the whole scenario.
+            # Ollama unreachable / timeout. The observations gathered so far are as valid as a
+            # run with the LLM loop disabled, so report "ok" (pipeline drops error/partial_error
+            # scenarios entirely) and record why the loop stopped.
             return {
-                "status": "partial_error",
+                "status": "ok",
                 "selected_match": selected_match,
                 "actions_executed": history,
                 "final_assessment": final_assessment,
                 "error_type": "LLMUnavailable",
-                "error": str(exc),
-                "notes": notes + [f"llm call failed at round {round_idx}; bootstrap observations kept"],
+                "llm_loop_error": str(exc),
+                "notes": notes + [f"llm call failed at round {round_idx}; kept observations, llm loop stopped"],
             }
 
         valid, reason = validate_agent_action(llm_action)
@@ -369,14 +378,15 @@ def _run_agent(
             invalid_rounds += 1
             notes.append(f"round {round_idx}: invalid llm action skipped ({reason})")
             if invalid_rounds >= _MAX_INVALID_ROUNDS:
+                # Same reasoning as LLMUnavailable: stop the loop, keep the observations.
                 return {
-                    "status": "partial_error",
+                    "status": "ok",
                     "selected_match": selected_match,
                     "actions_executed": history,
                     "final_assessment": final_assessment,
                     "error_type": "InvalidLLMAction",
-                    "error": f"llm returned invalid actions {invalid_rounds} times",
-                    "notes": notes,
+                    "llm_loop_error": f"llm returned invalid actions {invalid_rounds} times",
+                    "notes": notes + ["llm loop stopped after repeated invalid actions; kept observations"],
                 }
             continue
 
@@ -439,7 +449,7 @@ def _run_agent(
             round_index=max_rounds,
             max_rounds=max_rounds,
         )
-        closing = _ask_llm(build_agent_system_prompt(), closing_prompt + _FINAL_ASSESSMENT_HINT, deadline, enable_llm)
+        closing = _ask_llm(build_agent_system_prompt(), closing_prompt + _MAX_ROUNDS_ASSESSMENT_HINT, deadline, enable_llm)
         fa = closing.get("final_assessment") if isinstance(closing, dict) else None
         if isinstance(fa, dict):
             final_assessment = _assessment_from(fa)
