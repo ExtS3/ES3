@@ -5,7 +5,7 @@ import threading
 import time
 import asyncio
 
-from .action_schema import validate_agent_action
+from .action_schema import get_allowed_actions, validate_agent_action
 from .config import DEFAULT_MAX_DYNAMIC_ROUNDS
 from .llm_client import call_llm
 from .observation_schema import normalize_action_observation
@@ -63,6 +63,49 @@ def _llm_loop_enabled(enable_llm: bool | None) -> bool:
     if explicit is not None and explicit.strip():
         return explicit.strip().lower() in _TRUTHY
     return str(os.getenv("ENABLE_REAL_LLM_CALL", "false")).strip().lower() in _TRUTHY
+
+
+_MAX_INVALID_ROUNDS = 2
+# Below this many seconds an LLM round cannot finish usefully, so stop instead of starting one.
+_MIN_LLM_CALL_SEC = 5
+
+
+_NO_ACTION_YET_HINT = (
+    "\n\nYou have not run any scenario-specific action yet; the observations so far come only "
+    "from the fixed bootstrap. Before finishing, choose ONE action (not finish_analysis) that "
+    "triggers the behaviour described in the scenario's expected_flows, e.g. submit_mock_form, "
+    "click_extension_action, seed_dummy_local_storage or wait, then collect the evidence."
+)
+
+
+class _LLMDeadline(Exception):
+    """Raised when the dynamic-analysis deadline leaves no time for another LLM call."""
+
+
+def _ask_llm(system_prompt: str, user_prompt: str, deadline: float, enable_llm: bool | None) -> dict:
+    # LLM_TIMEOUT (300s on the server) used to be larger than the whole
+    # DYNAMIC_ANALYSIS_TIMEOUT_SEC budget (60s default), so one slow call could
+    # overrun the deadline. Cap each call at the time actually left.
+    remaining = deadline - time.monotonic()
+    if remaining < _MIN_LLM_CALL_SEC:
+        raise _LLMDeadline()
+    return call_llm(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        enable_real_call=enable_llm,
+        timeout_sec=int(remaining),
+    )
+
+
+def _invalid_action_hint(llm_action, reason: str) -> str:
+    bad = llm_action.get("action") if isinstance(llm_action, dict) else None
+    allowed = ", ".join(a for a in get_allowed_actions() if a != "cleanup_harness")
+    return (
+        f"\n\nYour previous answer was rejected ({reason}; action={bad!r}). "
+        f"Reply with exactly one JSON object whose \"action\" is one of: {allowed}."
+    )
 
 
 def run_llm_dynamic_analysis_agent(
@@ -196,6 +239,8 @@ def _run_agent(
                 "notes": notes + ["deterministic bootstrap completed; llm action loop skipped"],
             }
 
+    invalid_rounds = 0
+    llm_actions_run = 0
     for round_idx in range(1, int(max_rounds) + 1):
         if time.monotonic() > deadline:
             return {
@@ -219,26 +264,47 @@ def _run_agent(
         print("[prompt_mode] mode=ollama_compact", flush=True)
 
         try:
-            llm_action = call_llm(
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                enable_real_call=enable_llm,
-            )
+            llm_action = _ask_llm(system_prompt, prompt, deadline, enable_llm)
 
             if isinstance(llm_action, dict) and llm_action.get("parse_error"):
                 repair_prompt = build_repair_prompt_for_invalid_json(
                     raw_text=str(llm_action.get("raw_text", "")),
                     parse_error=str(llm_action.get("parse_error", "")),
                 )
-                llm_action = call_llm(
-                    [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": repair_prompt},
-                    ],
-                    enable_real_call=enable_llm,
+                llm_action = _ask_llm(system_prompt, repair_prompt, deadline, enable_llm)
+
+            valid, reason = validate_agent_action(llm_action)
+            if not valid:
+                # Small models often copy an action name the harness does not support.
+                # Tell it which ones are valid and ask once more instead of failing the scenario.
+                llm_action = _ask_llm(
+                    system_prompt,
+                    prompt + _invalid_action_hint(llm_action, reason),
+                    deadline,
+                    enable_llm,
                 )
+            elif (
+                isinstance(llm_action, dict)
+                and llm_action.get("action") == "finish_analysis"
+                and llm_actions_run == 0
+                and round_idx < max_rounds
+            ):
+                # Measured with qwen2.5:1.5b: it answered finish_analysis in round 1 for every
+                # scenario ("no evidence collected") without trying a single trigger, so the
+                # scenario doc never influenced the run. Ask once to try the expected flow first.
+                retry = _ask_llm(system_prompt, prompt + _NO_ACTION_YET_HINT, deadline, enable_llm)
+                if validate_agent_action(retry)[0]:
+                    llm_action = retry
+        except _LLMDeadline:
+            return {
+                "status": "partial_error",
+                "selected_match": selected_match,
+                "actions_executed": history,
+                "final_assessment": final_assessment,
+                "error_type": "DynamicAnalysisTimeout",
+                "error": "Not enough time left for another LLM call",
+                "notes": notes + [f"dynamic analysis timeout before llm round {round_idx}"],
+            }
         except RuntimeError as exc:
             # Ollama unreachable / timeout: keep the bootstrap observations instead of
             # failing the whole scenario.
@@ -254,13 +320,21 @@ def _run_agent(
 
         valid, reason = validate_agent_action(llm_action)
         if not valid:
-            return {
-                "status": "error",
-                "selected_match": selected_match,
-                "actions_executed": history,
-                "final_assessment": final_assessment,
-                "notes": [f"invalid llm action: {reason}"],
-            }
+            # Skip this round but keep what was observed so far. Only give up after
+            # repeated invalid rounds, so one bad answer no longer discards the scenario.
+            invalid_rounds += 1
+            notes.append(f"round {round_idx}: invalid llm action skipped ({reason})")
+            if invalid_rounds >= _MAX_INVALID_ROUNDS:
+                return {
+                    "status": "partial_error",
+                    "selected_match": selected_match,
+                    "actions_executed": history,
+                    "final_assessment": final_assessment,
+                    "error_type": "InvalidLLMAction",
+                    "error": f"llm returned invalid actions {invalid_rounds} times",
+                    "notes": notes,
+                }
+            continue
 
         action_name = llm_action.get("action")
         if action_name == "open_mock_page" and isinstance(preferred_target_url, str) and preferred_target_url:
@@ -288,6 +362,7 @@ def _run_agent(
             }
 
         observation = execute_action(llm_action)
+        llm_actions_run += 1
         row = normalize_action_observation(llm_action, observation)
         history.append(row)
 

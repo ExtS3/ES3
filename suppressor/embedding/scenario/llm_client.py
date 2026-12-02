@@ -151,6 +151,10 @@ def call_ollama(messages: Any, **kwargs) -> dict[str, Any]:
     temperature = _env_float("LLM_TEMPERATURE", 0.1)
     num_predict = _env_int("LLM_MAX_TOKENS", 256)
     timeout_sec = _env_int("LLM_TIMEOUT", 300)
+    # Callers with their own deadline (the dynamic agent) can only shorten the wait.
+    caller_timeout = kwargs.get("timeout_sec")
+    if isinstance(caller_timeout, (int, float)) and caller_timeout > 0:
+        timeout_sec = max(1, min(timeout_sec, int(caller_timeout)))
     keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "5m")
 
     _log_prompt_diagnostics(
