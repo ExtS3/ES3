@@ -78,6 +78,14 @@ _NO_ACTION_YET_HINT = (
 )
 
 
+_FINAL_ASSESSMENT_HINT = (
+    "\n\nYou chose finish_analysis but omitted final_assessment. Reply again with exactly this JSON "
+    "shape, judging only from the observations above: {\"action\": \"finish_analysis\", \"reason\": "
+    "\"...\", \"final_assessment\": {\"scenario_matched\": true|false, \"confidence_score\": 0.0-1.0, "
+    "\"matched_evidence\": [...], \"missing_evidence\": [...], \"safety_notes\": []}}"
+)
+
+
 class _LLMDeadline(Exception):
     """Raised when the dynamic-analysis deadline leaves no time for another LLM call."""
 
@@ -273,7 +281,9 @@ def _run_agent(
                 )
                 llm_action = _ask_llm(system_prompt, repair_prompt, deadline, enable_llm)
 
-            valid, reason = validate_agent_action(llm_action)
+            # Validate a copy: validate_agent_action fills a default final_assessment
+            # (confidence 0) in place, which would hide that the model omitted it.
+            valid, reason = validate_agent_action(dict(llm_action) if isinstance(llm_action, dict) else llm_action)
             if not valid:
                 # Small models often copy an action name the harness does not support.
                 # Tell it which ones are valid and ask once more instead of failing the scenario.
@@ -293,7 +303,22 @@ def _run_agent(
                 # scenario ("no evidence collected") without trying a single trigger, so the
                 # scenario doc never influenced the run. Ask once to try the expected flow first.
                 retry = _ask_llm(system_prompt, prompt + _NO_ACTION_YET_HINT, deadline, enable_llm)
-                if validate_agent_action(retry)[0]:
+                if validate_agent_action(dict(retry) if isinstance(retry, dict) else retry)[0]:
+                    llm_action = retry
+
+            if (
+                isinstance(llm_action, dict)
+                and llm_action.get("action") == "finish_analysis"
+                and not isinstance(llm_action.get("final_assessment"), dict)
+            ):
+                # Measured: qwen2.5:1.5b finished without final_assessment, which validation
+                # silently turns into confidence 0, so the LLM's 15% scoring weight was always 0.
+                retry = _ask_llm(system_prompt, prompt + _FINAL_ASSESSMENT_HINT, deadline, enable_llm)
+                if (
+                    isinstance(retry, dict)
+                    and retry.get("action") == "finish_analysis"
+                    and isinstance(retry.get("final_assessment"), dict)
+                ):
                     llm_action = retry
         except _LLMDeadline:
             return {
