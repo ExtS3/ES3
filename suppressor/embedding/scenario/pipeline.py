@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import traceback
 from datetime import datetime
@@ -19,6 +20,11 @@ from .evidence_scorer import score_scenario_evidence
 from .loader import load_scenario_doc
 from .risk_classifier import CRITICAL_TAGS, HIGH_TAGS, MEDIUM_TAGS, classify_final_risk
 from .selector import select_candidate_matches
+
+
+def _run_concrete_candidates_enabled() -> bool:
+    # On by default; set DYNAMIC_RUN_CONCRETE_CANDIDATES=false to restore the old skip.
+    return str(os.getenv("DYNAMIC_RUN_CONCRETE_CANDIDATES", "true")).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _clamp_01(value) -> float:
@@ -314,6 +320,26 @@ def run_multi_scenario_dynamic_rag_analysis(
         max_matches=max_matches,
     )
 
+    below_threshold_note = ""
+    if not matches and _run_concrete_candidates_enabled():
+        # Measured on ExtSample: 19/136 malicious samples never reached dynamic analysis because
+        # no scenario cleared min_final_score; 12 of them already had concrete suspicious-API
+        # evidence (they ended as MEDIUM without being executed). Run the single best candidate
+        # that has such evidence instead of skipping dynamic analysis entirely.
+        for cand in select_candidate_matches(
+            rerank_result=rerank_result,
+            vector_fingerprint=vector_fingerprint,
+            min_final_score=0.0,
+            max_matches=max_matches,
+        ):
+            if cand.get("concrete_api_evidence"):
+                matches = [{**cand, "below_threshold_concrete_candidate": True}]
+                below_threshold_note = (
+                    f"no scenario reached {float(min_final_score):.2f}; ran best candidate with concrete API "
+                    f"evidence ({cand.get('pattern_name')}, score {float(cand.get('candidate_score', 0.0) or 0.0):.3f})"
+                )
+                break
+
     if not matches:
         top_score = 0.0
         rows = rerank_result.get("reranked_matches", []) if isinstance(rerank_result, dict) else []
@@ -527,7 +553,7 @@ def run_multi_scenario_dynamic_rag_analysis(
         "selected_matches": matches,
         "scenario_results": scenario_results,
         "final_risk": final_risk,
-        "notes": [],
+        "notes": [below_threshold_note] if below_threshold_note else [],
     }
     compact = compact_dynamic_rag_result(result)
     result["compact_result"] = compact
