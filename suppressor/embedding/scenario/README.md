@@ -53,7 +53,9 @@ run_multi_scenario_dynamic_rag_analysis(vector_fingerprint, rerank_result)
   │
   ├── selector.py: select_candidate_matches()
   │     rerank_result에서 min_final_score 이상, doc_ref 중복 없는 상위 3개 선택
-  │     → 매칭 없으면 _classify_risk_from_fingerprint_only()로 정적 폴백
+  │     → 매칭이 없어도 구체적 API 증거가 있는 1순위 후보는 동적 분석 실행
+  │       (DYNAMIC_RUN_CONCRETE_CANDIDATES=false면 건너뜀)
+  │     → 그래도 없으면 _classify_risk_from_fingerprint_only()로 정적 폴백
   │
   ├── [각 후보 패턴에 대해 반복]
   │     │
@@ -61,8 +63,8 @@ run_multi_scenario_dynamic_rag_analysis(vector_fingerprint, rerank_result)
   │     │     embedding/scenario_docs/{pattern}.md 로드
   │     │
   │     ├── dynamic_agent.py: run_llm_dynamic_analysis_agent()
-  │     │     ┌── bootstrap: load_extension → open_mock_page
-  │     │     └── [max_rounds=8 반복]
+  │     │     ┌── bootstrap: load_extension → open_mock_page → 기본 관측 수집 (시나리오와 무관한 고정 동작)
+  │     │     └── [max_rounds=8 반복, ENABLE_REAL_LLM_CALL=true일 때만]
   │     │           prompt_builder: build_next_action_prompt_compact()
   │     │           llm_client: call_llm() → Ollama qwen2.5
   │     │           LLM 응답에서 action JSON 파싱
@@ -138,6 +140,8 @@ Chrome 브라우저를 Playwright로 제어해 확장 프로그램의 실제 동
 - 더미 값만 사용 (`seed_dummy_local_storage`, `body_contains_dummy_secret`)
 - 실제 외부 네트워크 요청 차단 및 인터셉트 (`is_allowed_request`)
 - mock page, localhost endpoint만 허용
+- localhost 외 통신은 닫힌 프록시(`DYNAMIC_HARNESS_BLOCK_PROXY`, 기본 `127.0.0.1:9`)로 보내 IP 직접 접속·WebSocket도 차단
+- `--no-sandbox`는 Linux root(Docker)에서만 사용 (`DYNAMIC_HARNESS_NO_SANDBOX`로 강제 가능)
 
 **주요 기능**: 확장 ZIP 해제 → Chromium에 확장 로드 → mock 페이지 서빙 → 네트워크 요청 인터셉트 → content_script 실행 감지 → service worker 상태 확인 → 액션별 Playwright 제어
 
@@ -145,10 +149,15 @@ Chrome 브라우저를 Playwright로 제어해 확장 프로그램의 실제 동
 
 `run_llm_dynamic_analysis_agent()` — LLM 에이전트 루프를 실행합니다.
 
-1. bootstrap: `load_extension` → `open_mock_page` 순으로 자동 실행
-2. `max_rounds`(최대 8번)만큼 반복: 프롬프트 생성 → LLM 호출 → 액션 파싱·검증 → 실행 → 히스토리 추가
-3. `finish_analysis` 액션 또는 timeout으로 종료
-4. `DYNAMIC_ANALYSIS_TIMEOUT_SEC` 환경변수로 전체 타임아웃 제어 (기본 60초)
+1. bootstrap: `load_extension` → `open_mock_page` → 기본 관측 수집을 자동 실행 (시나리오와 무관한 고정 동작)
+2. `ENABLE_REAL_LLM_CALL=true`일 때만 LLM 루프 실행. 꺼져 있으면 bootstrap 결과만 반환하고 `notes`/compact의 `llm_loop_skipped`에 표시 (`DYNAMIC_AGENT_LLM_AFTER_BOOTSTRAP`로 루프만 따로 강제 가능)
+3. `max_rounds`(최대 8번)만큼 반복: 프롬프트 생성 → LLM 호출 → 액션 파싱·검증 → 실행 → 히스토리 추가
+   - 허용되지 않은 액션은 허용 목록을 알려 한 번 재요청, 2회 반복되면 루프 중단(관측값 유지)
+   - 시나리오 액션 없이 바로 종료하거나 `final_assessment`를 빠뜨리면 한 번 재요청
+   - max_rounds 도달 시 지금까지 관측값으로 최종 판단을 한 번 요청
+4. `finish_analysis` 액션 또는 timeout으로 종료. `cleanup_harness`는 시나리오마다 마지막에 한 번 실행
+5. `DYNAMIC_ANALYSIS_TIMEOUT_SEC` 환경변수로 시나리오당 타임아웃 제어 (기본 60초, CPU에서 LLM 사용 시 300 권장). LLM 호출 대기 시간은 남은 시간 안으로 자동 단축
+6. Ollama 장애 시 LLM 루프만 멈추고 status `ok`로 관측값 유지 (LLM off와 같은 기준으로 판정)
 
 ### prompt_builder.py
 
@@ -163,6 +172,8 @@ LLM에 전달할 프롬프트를 생성합니다.
 
 vector_fingerprint, 시나리오 문서, 관찰 히스토리를 요약해 LLM 컨텍스트 윈도우에 맞게 압축합니다.
 
+시나리오 문서는 `scenario_docs/*.md`의 제목(`Purpose`, `Matched Static Pattern`, `Expected Flows`, `Evidence to Collect`, `Allowed Dynamic Actions` 등) 기준으로 섹션을 추출합니다. `Forbidden Actions`는 제외하고, 허용 액션 중 `action_schema`에 없는 액션도 프롬프트에서 뺍니다.
+
 ### llm_client.py
 
 `call_llm(messages, **kwargs)` — Ollama API를 호출합니다.
@@ -173,9 +184,9 @@ vector_fingerprint, 시나리오 문서, 관찰 히스토리를 요약해 LLM �
 | `LOCAL_LLM_MODEL`   | `qwen2.5:1.5b-instruct-q4_K_M`    | 모델명                             |
 | `LLM_TEMPERATURE`   | 0.1                               | 생성 온도                          |
 | `LLM_MAX_TOKENS`    | 256                               | 최대 토큰                          |
-| `LLM_TIMEOUT`       | 300                               | 요청 타임아웃(초)                  |
+| `LLM_TIMEOUT`       | 300                               | 요청 타임아웃(초, 동적 에이전트는 남은 시간으로 단축) |
 | `OLLAMA_KEEP_ALIVE` | 5m                                | 모델 메모리 유지 시간              |
-| `ENABLE_LLM`        | 1                                 | `0`이면 LLM 호출 없이 빈 응답 반환 |
+| `ENABLE_REAL_LLM_CALL` | false                          | `true`일 때만 동적 에이전트 LLM 루프 실행 |
 
 ### selector.py
 
