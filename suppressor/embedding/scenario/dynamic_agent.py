@@ -86,6 +86,25 @@ _FINAL_ASSESSMENT_HINT = (
 )
 
 
+def _assessment_from(fa: dict) -> dict:
+    """Normalize a model-written final_assessment without crashing on sloppy values
+    (e.g. a copied placeholder like "<number ...>" or "true" as a string)."""
+    try:
+        conf = float(fa.get("confidence_score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    matched = fa.get("scenario_matched", False)
+    if isinstance(matched, str):
+        matched = matched.strip().lower() in _TRUTHY
+    return {
+        "scenario_matched": bool(matched),
+        "confidence_score": min(max(conf, 0.0), 1.0),
+        "matched_evidence": fa.get("matched_evidence", []) if isinstance(fa.get("matched_evidence", []), list) else [],
+        "missing_evidence": fa.get("missing_evidence", []) if isinstance(fa.get("missing_evidence", []), list) else [],
+        "safety_notes": fa.get("safety_notes", []) if isinstance(fa.get("safety_notes", []), list) else [],
+    }
+
+
 class _LLMDeadline(Exception):
     """Raised when the dynamic-analysis deadline leaves no time for another LLM call."""
 
@@ -371,13 +390,7 @@ def _run_agent(
         if action_name == "finish_analysis":
             fa = llm_action.get("final_assessment")
             if isinstance(fa, dict):
-                final_assessment = {
-                    "scenario_matched": bool(fa.get("scenario_matched", False)),
-                    "confidence_score": float(fa.get("confidence_score", 0.0) or 0.0),
-                    "matched_evidence": fa.get("matched_evidence", []) if isinstance(fa.get("matched_evidence", []), list) else [],
-                    "missing_evidence": fa.get("missing_evidence", []) if isinstance(fa.get("missing_evidence", []), list) else [],
-                    "safety_notes": fa.get("safety_notes", []) if isinstance(fa.get("safety_notes", []), list) else [],
-                }
+                final_assessment = _assessment_from(fa)
             return {
                 "status": "ok",
                 "selected_match": selected_match,
@@ -414,10 +427,29 @@ def _run_agent(
                 "notes": notes,
             }
 
+    # Measured: 3b-7b models kept collecting until max_rounds and never finished, so their
+    # verdict was always the default 0. Ask once for a verdict on everything observed.
+    notes.append("maximum dynamic rounds reached before finish_analysis")
+    try:
+        closing_prompt = build_next_action_prompt_compact(
+            vector_fingerprint=vector_fingerprint,
+            selected_match=selected_match,
+            scenario_doc=scenario_doc,
+            observation_history=history,
+            round_index=max_rounds,
+            max_rounds=max_rounds,
+        )
+        closing = _ask_llm(build_agent_system_prompt(), closing_prompt + _FINAL_ASSESSMENT_HINT, deadline, enable_llm)
+        fa = closing.get("final_assessment") if isinstance(closing, dict) else None
+        if isinstance(fa, dict):
+            final_assessment = _assessment_from(fa)
+            notes.append("final_assessment requested after max rounds")
+    except (_LLMDeadline, RuntimeError):
+        pass
     return {
         "status": "max_rounds_reached",
         "selected_match": selected_match,
         "actions_executed": history,
         "final_assessment": final_assessment,
-        "notes": ["maximum dynamic rounds reached before finish_analysis"],
+        "notes": notes,
     }

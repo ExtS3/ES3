@@ -53,6 +53,13 @@ ACTION_PURPOSES = {
 }
 
 
+_FINISH_GUIDANCE = (
+    "Finish as soon as the observations show the scenario's expected flow or clearly rule it out; "
+    "do not repeat the same collect action. In final_assessment, replace each <...> with your own "
+    "judgment from the observations (do not copy the placeholder text).\n\n"
+)
+
+
 def build_agent_system_prompt() -> str:
     return (
         "You are a Chrome extension dynamic security analysis agent. "
@@ -460,8 +467,11 @@ def build_next_action_prompt_compact(
         "[Output JSON]\n"
         "Return exactly one JSON object.\n"
         "No markdown.\n"
-        "No explanation outside JSON.\n\n"
-        "Action output:\n"
+        "No explanation outside JSON.\n"
+        # The Finish example used to hard-code false/0.0; every model tested (1.5b-7b) copied it
+        # verbatim, so the LLM verdict was always 0. Values below are placeholders to fill in.
+        + _FINISH_GUIDANCE
+        + "Action output:\n"
         "{\n"
         "  \"action\": \"string\",\n"
         "  \"target\": \"string\",\n"
@@ -473,8 +483,8 @@ def build_next_action_prompt_compact(
         "  \"target\": \"\",\n"
         "  \"reason\": \"string\",\n"
         "  \"final_assessment\": {\n"
-        "    \"scenario_matched\": false,\n"
-        "    \"confidence_score\": 0.0,\n"
+        "    \"scenario_matched\": <true if the observations show the expected flow, else false>,\n"
+        "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
         "    \"matched_evidence\": [],\n"
         "    \"missing_evidence\": [],\n"
         "    \"safety_notes\": []\n"
@@ -522,8 +532,9 @@ def build_next_action_prompt_compact(
             "[Output JSON]\n"
             "Return exactly one JSON object.\n"
             "No markdown.\n"
-            "No explanation outside JSON.\n\n"
-            "Action output:\n"
+            "No explanation outside JSON.\n"
+            + _FINISH_GUIDANCE
+            + "Action output:\n"
             "{\n"
             "  \"action\": \"string\",\n"
             "  \"target\": \"string\",\n"
@@ -535,8 +546,8 @@ def build_next_action_prompt_compact(
             "  \"target\": \"\",\n"
             "  \"reason\": \"string\",\n"
             "  \"final_assessment\": {\n"
-            "    \"scenario_matched\": false,\n"
-            "    \"confidence_score\": 0.0,\n"
+            "    \"scenario_matched\": <true if the observations show the expected flow, else false>,\n"
+            "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
             "    \"matched_evidence\": [],\n"
             "    \"missing_evidence\": [],\n"
             "    \"safety_notes\": []\n"
@@ -562,7 +573,7 @@ def build_repair_prompt_for_invalid_json(raw_text: str, parse_error: str) -> str
         "1) Action:\n"
         "{\"action\":\"string\",\"target\":\"string\",\"reason\":\"string\",\"input\":{}}\n"
         "2) Finish:\n"
-        "{\"action\":\"finish_analysis\",\"target\":\"\",\"reason\":\"string\",\"final_assessment\":{\"scenario_matched\":false,\"confidence_score\":0.0,\"matched_evidence\":[],\"missing_evidence\":[],\"safety_notes\":[]}}\n"
+        "{\"action\":\"finish_analysis\",\"target\":\"\",\"reason\":\"string\",\"final_assessment\":{\"scenario_matched\":<true|false>,\"confidence_score\":<0.0-1.0 from evidence>,\"matched_evidence\":[],\"missing_evidence\":[],\"safety_notes\":[]}}\n"
     )
 
 
@@ -627,7 +638,7 @@ def build_next_action_prompt(
         "  \"reason\": \"\",\n"
         "  \"final_assessment\": {\n"
         "    \"scenario_matched\": true,\n"
-        "    \"confidence_score\": 0.0,\n"
+        "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
         "    \"matched_evidence\": [],\n"
         "    \"missing_evidence\": [],\n"
         "    \"safety_notes\": []\n"
