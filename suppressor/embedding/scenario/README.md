@@ -53,9 +53,7 @@ run_multi_scenario_dynamic_rag_analysis(vector_fingerprint, rerank_result)
   │
   ├── selector.py: select_candidate_matches()
   │     rerank_result에서 min_final_score 이상, doc_ref 중복 없는 상위 3개 선택
-  │     → 매칭이 없어도 구체적 API 증거가 있는 1순위 후보는 동적 분석 실행
-  │       (DYNAMIC_RUN_CONCRETE_CANDIDATES=false면 건너뜀)
-  │     → 그래도 없으면 _classify_risk_from_fingerprint_only()로 정적 폴백
+  │     → 매칭 없으면 _classify_risk_from_fingerprint_only()로 정적 폴백
   │
   ├── [각 후보 패턴에 대해 반복]
   │     │
@@ -140,8 +138,9 @@ Chrome 브라우저를 Playwright로 제어해 확장 프로그램의 실제 동
 - 더미 값만 사용 (`seed_dummy_local_storage`, `body_contains_dummy_secret`)
 - 실제 외부 네트워크 요청 차단 및 인터셉트 (`is_allowed_request`)
 - mock page, localhost endpoint만 허용
-- localhost 외 통신은 닫힌 프록시(`DYNAMIC_HARNESS_BLOCK_PROXY`, 기본 `127.0.0.1:9`)로 보내 IP 직접 접속·WebSocket도 차단
-- `--no-sandbox`는 Linux root(Docker)에서만 사용 (`DYNAMIC_HARNESS_NO_SANDBOX`로 강제 가능)
+- localhost 외 TCP 통신(HTTP·WebSocket)은 닫힌 프록시(`DYNAMIC_HARNESS_BLOCK_PROXY`, 기본 `127.0.0.1:9`)로 보내 IP 직접 접속도 차단
+- WebRTC UDP는 프록시를 거치지 않으므로 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`로 차단
+- `--no-sandbox`는 Linux root에서만 사용 (`DYNAMIC_HARNESS_NO_SANDBOX`로 강제 가능). **현재 Docker 이미지는 root로 실행되므로 컨테이너에서는 여전히 sandbox 없이 동작**하며, 비root 실행은 별도 작업이 필요합니다
 
 **주요 기능**: 확장 ZIP 해제 → Chromium에 확장 로드 → mock 페이지 서빙 → 네트워크 요청 인터셉트 → content_script 실행 감지 → service worker 상태 확인 → 액션별 Playwright 제어
 
@@ -155,9 +154,10 @@ Chrome 브라우저를 Playwright로 제어해 확장 프로그램의 실제 동
    - 허용되지 않은 액션은 허용 목록을 알려 한 번 재요청, 2회 반복되면 루프 중단(관측값 유지)
    - 시나리오 액션 없이 바로 종료하거나 `final_assessment`를 빠뜨리면 한 번 재요청
    - max_rounds 도달 시 지금까지 관측값으로 최종 판단을 한 번 요청
+   - 재요청은 선택 사항: 남은 시간이 부족하거나 호출이 실패하면 재요청만 건너뛰고 이미 받은 답을 사용
 4. `finish_analysis` 액션 또는 timeout으로 종료. `cleanup_harness`는 시나리오마다 마지막에 한 번 실행
-5. `DYNAMIC_ANALYSIS_TIMEOUT_SEC` 환경변수로 시나리오당 타임아웃 제어 (기본 60초, CPU에서 LLM 사용 시 300 권장). LLM 호출 대기 시간은 남은 시간 안으로 자동 단축
-6. Ollama 장애 시 LLM 루프만 멈추고 status `ok`로 관측값 유지 (LLM off와 같은 기준으로 판정)
+5. `DYNAMIC_ANALYSIS_TIMEOUT_SEC` 환경변수로 시나리오당 타임아웃 제어 (코드 기본 60초, compose 기본 300초). LLM 호출 대기 시간은 남은 시간 안으로 자동 단축
+6. 루프 중 타임아웃(`DynamicAnalysisTimeout`), Ollama 장애(`LLMUnavailable`, `llm_client.LLMCallError`), 잘못된 액션 반복(`InvalidLLMAction`)은 LLM 루프만 멈추고 status `ok`로 관측값을 유지 (LLM off와 같은 기준으로 판정). `error_type`과 최상위 `notes`, warning 로그로 확인 가능
 
 ### prompt_builder.py
 

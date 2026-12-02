@@ -63,7 +63,7 @@ suppressor/
 │   ├── vscode_analysis/             # VSCode(VSIX) 전용 Tier1 정적 분석
 │   ├── profile/                     # 버전별 Extension 변경 이력 · diff
 │   ├── scanners/                    # 5개 정적 스캐너 + 난독화 탐지
-│   └── tests/                       # 단위 테스트 (pytest, 88개)
+│   └── tests/                       # 단위 테스트 (pytest, 99개)
 │
 ├── Dynamic_RAG/                     # 확장 정적 지문 추출
 │   ├── rag_fingerprint/             # vector_fingerprint.json 생성 파이프라인 (12개 py)
@@ -155,6 +155,7 @@ suppressor/
 | ------------------------------- | -------------------------------- | ----------------------------------------- |
 | VSCode 룰 엔진 테스트 (66개)    | `backend/tests/vscode_analysis/` | `backend/tests/vscode_analysis/README.md` |
 | Extension Profile 테스트 (22개) | `backend/tests/profile/`         | `backend/tests/profile/README.md`         |
+| 동적 에이전트 LLM 루프 테스트 (11개) | `backend/tests/dynamic_agent/` | `backend/tests/README.md` |
 | 전체 테스트 실행                | `pytest backend/tests`           | `backend/tests/README.md`                 |
 
 ### 인프라·CI

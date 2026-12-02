@@ -66,7 +66,13 @@ def is_safe_target_url(url: str) -> bool:
 def _dead_proxy_args() -> list[str]:
     # Read at launch time so a value loaded from .env after import still applies.
     proxy = os.getenv("DYNAMIC_HARNESS_BLOCK_PROXY", "").strip() or "http://127.0.0.1:9"
-    return [f"--proxy-server={proxy}", "--proxy-bypass-list=localhost;127.0.0.1"]
+    return [
+        f"--proxy-server={proxy}",
+        "--proxy-bypass-list=localhost;127.0.0.1",
+        # WebRTC UDP (STUN/TURN to raw IPs) does not go through --proxy-server. Without this,
+        # Chromium still gathered a UDP candidate; with it, none (checked locally).
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ]
 
 
 def _needs_no_sandbox() -> bool:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -7,13 +8,15 @@ import asyncio
 
 from .action_schema import get_allowed_actions, validate_agent_action
 from .config import DEFAULT_MAX_DYNAMIC_ROUNDS
-from .llm_client import call_llm
+from .llm_client import LLMCallError, call_llm
 from .observation_schema import normalize_action_observation
 from .prompt_builder import (
     build_agent_system_prompt,
     build_next_action_prompt_compact,
     build_repair_prompt_for_invalid_json,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _default_final_assessment() -> dict:
@@ -132,6 +135,31 @@ def _ask_llm(system_prompt: str, user_prompt: str, deadline: float, enable_llm: 
         enable_real_call=enable_llm,
         timeout_sec=int(remaining),
     )
+
+
+def _ask_optional(system_prompt: str, user_prompt: str, deadline: float, enable_llm: bool | None):
+    """A follow-up LLM request that is nice to have. Returns None instead of raising when
+    there is no time left or the call fails, so the caller keeps the answer it already has."""
+    try:
+        return _ask_llm(system_prompt, user_prompt, deadline, enable_llm)
+    except (_LLMDeadline, LLMCallError):
+        return None
+
+
+def _loop_timeout_result(selected_match: dict, history: list[dict], final_assessment: dict,
+                         notes: list[str], round_idx: int) -> dict:
+    # status "ok" on purpose: pipeline treats error/partial_error scenarios as failed and drops
+    # their observations, which made a timeout (the common ending on CPU) discard the scenario.
+    # error_type still marks the timeout for risk_classifier (dynamic_analysis_timeout).
+    return {
+        "status": "ok",
+        "selected_match": selected_match,
+        "actions_executed": history,
+        "final_assessment": final_assessment,
+        "error_type": "DynamicAnalysisTimeout",
+        "llm_loop_error": "dynamic analysis timeout",
+        "notes": notes + [f"dynamic analysis timeout at llm round {round_idx}; kept observations"],
+    }
 
 
 def _invalid_action_hint(llm_action, reason: str) -> str:
@@ -278,15 +306,7 @@ def _run_agent(
     llm_actions_run = 0
     for round_idx in range(1, int(max_rounds) + 1):
         if time.monotonic() > deadline:
-            return {
-                "status": "partial_error",
-                "selected_match": selected_match,
-                "actions_executed": history,
-                "final_assessment": final_assessment,
-                "error_type": "DynamicAnalysisTimeout",
-                "error": "Dynamic analysis exceeded timeout",
-                "notes": notes + ["dynamic analysis timeout"],
-            }
+            return _loop_timeout_result(selected_match, history, final_assessment, notes, round_idx)
         system_prompt = build_agent_system_prompt()
         prompt = build_next_action_prompt_compact(
             vector_fingerprint=vector_fingerprint,
@@ -311,15 +331,14 @@ def _run_agent(
             # Validate a copy: validate_agent_action fills a default final_assessment
             # (confidence 0) in place, which would hide that the model omitted it.
             valid, reason = validate_agent_action(dict(llm_action) if isinstance(llm_action, dict) else llm_action)
+            # The re-asks below are optional: if the deadline leaves no room for one, keep the
+            # answer we already have instead of discarding the scenario (_ask_optional -> None).
             if not valid:
                 # Small models often copy an action name the harness does not support.
                 # Tell it which ones are valid and ask once more instead of failing the scenario.
-                llm_action = _ask_llm(
-                    system_prompt,
-                    prompt + _invalid_action_hint(llm_action, reason),
-                    deadline,
-                    enable_llm,
-                )
+                retry = _ask_optional(system_prompt, prompt + _invalid_action_hint(llm_action, reason), deadline, enable_llm)
+                if retry is not None:
+                    llm_action = retry
             elif (
                 isinstance(llm_action, dict)
                 and llm_action.get("action") == "finish_analysis"
@@ -329,8 +348,8 @@ def _run_agent(
                 # Measured with qwen2.5:1.5b: it answered finish_analysis in round 1 for every
                 # scenario ("no evidence collected") without trying a single trigger, so the
                 # scenario doc never influenced the run. Ask once to try the expected flow first.
-                retry = _ask_llm(system_prompt, prompt + _NO_ACTION_YET_HINT, deadline, enable_llm)
-                if validate_agent_action(dict(retry) if isinstance(retry, dict) else retry)[0]:
+                retry = _ask_optional(system_prompt, prompt + _NO_ACTION_YET_HINT, deadline, enable_llm)
+                if retry is not None and validate_agent_action(dict(retry) if isinstance(retry, dict) else retry)[0]:
                     llm_action = retry
 
             if (
@@ -340,7 +359,7 @@ def _run_agent(
             ):
                 # Measured: qwen2.5:1.5b finished without final_assessment, which validation
                 # silently turns into confidence 0, so the LLM's 15% scoring weight was always 0.
-                retry = _ask_llm(system_prompt, prompt + _FINAL_ASSESSMENT_HINT, deadline, enable_llm)
+                retry = _ask_optional(system_prompt, prompt + _FINAL_ASSESSMENT_HINT, deadline, enable_llm)
                 if (
                     isinstance(retry, dict)
                     and retry.get("action") == "finish_analysis"
@@ -348,19 +367,13 @@ def _run_agent(
                 ):
                     llm_action = retry
         except _LLMDeadline:
-            return {
-                "status": "partial_error",
-                "selected_match": selected_match,
-                "actions_executed": history,
-                "final_assessment": final_assessment,
-                "error_type": "DynamicAnalysisTimeout",
-                "error": "Not enough time left for another LLM call",
-                "notes": notes + [f"dynamic analysis timeout before llm round {round_idx}"],
-            }
-        except RuntimeError as exc:
-            # Ollama unreachable / timeout. The observations gathered so far are as valid as a
-            # run with the LLM loop disabled, so report "ok" (pipeline drops error/partial_error
-            # scenarios entirely) and record why the loop stopped.
+            # No time for the round's main call (or its JSON repair). Stop the loop but keep
+            # the observations: pipeline drops error/partial_error scenarios entirely.
+            return _loop_timeout_result(selected_match, history, final_assessment, notes, round_idx)
+        except LLMCallError as exc:
+            # Ollama unreachable / timeout / HTTP error. The observations gathered so far are as
+            # valid as a run with the LLM loop disabled, so report "ok" and record why it stopped.
+            logger.warning("dynamic agent LLM call failed at round %s; llm loop stopped: %s", round_idx, exc)
             return {
                 "status": "ok",
                 "selected_match": selected_match,
@@ -454,7 +467,7 @@ def _run_agent(
         if isinstance(fa, dict):
             final_assessment = _assessment_from(fa)
             notes.append("final_assessment requested after max rounds")
-    except (_LLMDeadline, RuntimeError):
+    except (_LLMDeadline, LLMCallError):
         pass
     return {
         "status": "max_rounds_reached",

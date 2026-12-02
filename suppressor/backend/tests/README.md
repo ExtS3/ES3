@@ -1,6 +1,6 @@
 # backend/tests
 
-suppressor 백엔드 단위 테스트 모음입니다. **pytest 기반**, 총 88개 테스트.
+suppressor 백엔드 단위 테스트 모음입니다. **pytest 기반**, 총 99개 테스트.
 
 > 이름이 `tests`지만 잠깐 쓰는 임시 파일이 아닙니다. 운영 코드를 수정하거나 룰을 변경할 때 의도치 않은 동작 변화를 잡아주는 안전망입니다. **삭제하면 안 됩니다.**
 
@@ -18,6 +18,7 @@ pytest backend/tests -v
 # 폴더별 실행
 pytest backend/tests/profile
 pytest backend/tests/vscode_analysis
+pytest backend/tests/dynamic_agent
 ```
 
 > pytest가 없으면 `pip install pytest`로 설치합니다. 운영 의존성이 아니라 `requirements.txt`에 추가하지 않아도 됩니다.
@@ -28,6 +29,10 @@ pytest backend/tests/vscode_analysis
 
 ```
 backend/tests/
+├── dynamic_agent/              # embedding/scenario/dynamic_agent.py 검증 (11개)
+│   ├── conftest.py             # suppressor/ sys.path 추가
+│   └── test_dynamic_agent.py   # LLM 루프 재요청·타임아웃·장애 처리
+│
 ├── profile/                    # backend/profile/ 검증 (22개)
 │   ├── conftest.py             # backend/ sys.path 추가
 │   └── test_builder.py         # 스냅샷·diff·프로필 조립 전체
@@ -44,6 +49,20 @@ backend/tests/
 ---
 
 ## 폴더별 커버리지
+
+### dynamic_agent/ — `embedding/scenario/dynamic_agent.py` 검증
+
+Ollama·Playwright 없이 가짜 `call_llm`, 가짜 `execute_action`, 가짜 시계(`time.monotonic`)로 LLM 루프를 검증합니다.
+
+| 대상 | 내용 |
+| --- | --- |
+| 잘못된 액션 | 2번 반복 시 루프 중단, status `ok`, 관측값 유지 |
+| 재요청 | final_assessment 누락·시나리오 액션 없이 종료 시 한 번 재요청, 시간이 부족하면 받은 답 유지 |
+| 타임아웃 | 라운드 시작·본 호출 시점에 시간이 부족해도 status `ok`로 관측값 유지 |
+| max_rounds | 도달 시 최종 판단 한 번 요청 |
+| LLM 장애 | `LLMCallError`만 `LLMUnavailable`로 처리, 다른 RuntimeError는 그대로 전파 |
+| 루프 생략 표시 | `ENABLE_REAL_LLM_CALL=false`면 compact에 `llm_loop_skipped` |
+| 시나리오 문서 | 문서별 추출 결과가 서로 다르고, 허용 액션은 스키마에 있는 것만 |
 
 ### profile/ — `backend/profile/` 검증
 
