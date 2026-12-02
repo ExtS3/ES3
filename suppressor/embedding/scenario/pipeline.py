@@ -21,6 +21,18 @@ from .risk_classifier import CRITICAL_TAGS, HIGH_TAGS, MEDIUM_TAGS, classify_fin
 from .selector import select_candidate_matches
 
 
+def _llm_loop_issue_notes(scenario_results: list[dict]) -> list[str]:
+    """Surface LLM-loop problems at the top level. The agent keeps status "ok" when the LLM
+    fails or times out (so observations are kept), which would otherwise hide an Ollama outage."""
+    counts: dict[str, int] = {}
+    for s in scenario_results:
+        ar = s.get("agent_result", {}) if isinstance(s, dict) and isinstance(s.get("agent_result"), dict) else {}
+        et = ar.get("error_type")
+        if et in {"LLMUnavailable", "InvalidLLMAction", "DynamicAnalysisTimeout"}:
+            counts[et] = counts.get(et, 0) + 1
+    return [f"llm loop stopped early in {n}/{len(scenario_results)} scenario(s): {et}" for et, n in sorted(counts.items())]
+
+
 def _clamp_01(value) -> float:
     try:
         v = float(value)
@@ -527,7 +539,7 @@ def run_multi_scenario_dynamic_rag_analysis(
         "selected_matches": matches,
         "scenario_results": scenario_results,
         "final_risk": final_risk,
-        "notes": [],
+        "notes": _llm_loop_issue_notes(scenario_results),
     }
     compact = compact_dynamic_rag_result(result)
     result["compact_result"] = compact

@@ -53,6 +53,13 @@ ACTION_PURPOSES = {
 }
 
 
+_FINISH_GUIDANCE = (
+    "Finish as soon as the observations show the scenario's expected flow or clearly rule it out; "
+    "do not repeat the same collect action. In final_assessment, replace each <...> with your own "
+    "judgment from the observations (do not copy the placeholder text).\n\n"
+)
+
+
 def build_agent_system_prompt() -> str:
     return (
         "You are a Chrome extension dynamic security analysis agent. "
@@ -211,10 +218,17 @@ def _extract_scenario_sections(scenario_doc: str) -> dict:
     if not text.strip():
         return {"summary": ""}
 
+    # Order matters: the first matching key wins, so specific headings come first.
+    # Headings follow embedding/scenario_docs/*.md ("## 1. Purpose", "## 3. Expected Flows", ...).
+    # Purpose / Matched Static Pattern / Expected Flows are the only scenario-specific
+    # sections; the old map missed all three, so every scenario looked the same to the LLM.
     key_map = {
-        "goal": ["goal", "목적", "overview"],
-        "required_evidence": ["required evidence", "evidence", "탐지 근거"],
-        "allowed_actions": ["allowed actions", "actions"],
+        "_forbidden_actions": ["forbidden action"],  # dropped below; must not merge into allowed_actions
+        "goal": ["purpose", "goal", "목적", "overview"],
+        "matched_static_pattern": ["matched static pattern", "static pattern"],
+        "expected_flows": ["expected flow"],
+        "required_evidence": ["required evidence", "evidence to collect", "evidence", "탐지 근거"],
+        "allowed_actions": ["allowed dynamic actions", "allowed actions"],
         "stop_condition": ["stop condition", "success criteria"],
         "safety_notes": ["safety notes", "안전"],
     }
@@ -236,8 +250,24 @@ def _extract_scenario_sections(scenario_doc: str) -> dict:
             section_lines[current_key].append(line)
 
     extracted = {
-        k: "\n".join(v).strip()[:1200] for k, v in section_lines.items() if "\n".join(v).strip()
+        k: "\n".join(v).strip()[:1200]
+        for k, v in section_lines.items()
+        if "\n".join(v).strip() and not k.startswith("_")
     }
+
+    # Docs list actions the harness schema rejects (collect_tab_events, collect_console_hooks,
+    # seed_dummy_cookie_store, ...). If the LLM copies one, validate_agent_action fails and the
+    # whole scenario ends as "error", so only pass along actions the schema accepts.
+    if "allowed_actions" in extracted:
+        schema_allowed = set(get_allowed_actions())
+        kept = [
+            ln for ln in extracted["allowed_actions"].splitlines()
+            if ln.strip().lstrip("-* ").strip("` ") in schema_allowed
+        ]
+        if kept:
+            extracted["allowed_actions"] = "\n".join(kept)
+        else:
+            extracted.pop("allowed_actions")
 
     if extracted:
         return extracted
@@ -437,8 +467,11 @@ def build_next_action_prompt_compact(
         "[Output JSON]\n"
         "Return exactly one JSON object.\n"
         "No markdown.\n"
-        "No explanation outside JSON.\n\n"
-        "Action output:\n"
+        "No explanation outside JSON.\n"
+        # The Finish example used to hard-code false/0.0; every model tested (1.5b-7b) copied it
+        # verbatim, so the LLM verdict was always 0. Values below are placeholders to fill in.
+        + _FINISH_GUIDANCE
+        + "Action output:\n"
         "{\n"
         "  \"action\": \"string\",\n"
         "  \"target\": \"string\",\n"
@@ -450,8 +483,8 @@ def build_next_action_prompt_compact(
         "  \"target\": \"\",\n"
         "  \"reason\": \"string\",\n"
         "  \"final_assessment\": {\n"
-        "    \"scenario_matched\": false,\n"
-        "    \"confidence_score\": 0.0,\n"
+        "    \"scenario_matched\": <true if the observations show the expected flow, else false>,\n"
+        "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
         "    \"matched_evidence\": [],\n"
         "    \"missing_evidence\": [],\n"
         "    \"safety_notes\": []\n"
@@ -499,8 +532,9 @@ def build_next_action_prompt_compact(
             "[Output JSON]\n"
             "Return exactly one JSON object.\n"
             "No markdown.\n"
-            "No explanation outside JSON.\n\n"
-            "Action output:\n"
+            "No explanation outside JSON.\n"
+            + _FINISH_GUIDANCE
+            + "Action output:\n"
             "{\n"
             "  \"action\": \"string\",\n"
             "  \"target\": \"string\",\n"
@@ -512,8 +546,8 @@ def build_next_action_prompt_compact(
             "  \"target\": \"\",\n"
             "  \"reason\": \"string\",\n"
             "  \"final_assessment\": {\n"
-            "    \"scenario_matched\": false,\n"
-            "    \"confidence_score\": 0.0,\n"
+            "    \"scenario_matched\": <true if the observations show the expected flow, else false>,\n"
+            "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
             "    \"matched_evidence\": [],\n"
             "    \"missing_evidence\": [],\n"
             "    \"safety_notes\": []\n"
@@ -539,7 +573,7 @@ def build_repair_prompt_for_invalid_json(raw_text: str, parse_error: str) -> str
         "1) Action:\n"
         "{\"action\":\"string\",\"target\":\"string\",\"reason\":\"string\",\"input\":{}}\n"
         "2) Finish:\n"
-        "{\"action\":\"finish_analysis\",\"target\":\"\",\"reason\":\"string\",\"final_assessment\":{\"scenario_matched\":false,\"confidence_score\":0.0,\"matched_evidence\":[],\"missing_evidence\":[],\"safety_notes\":[]}}\n"
+        "{\"action\":\"finish_analysis\",\"target\":\"\",\"reason\":\"string\",\"final_assessment\":{\"scenario_matched\":<true|false>,\"confidence_score\":<0.0-1.0 from evidence>,\"matched_evidence\":[],\"missing_evidence\":[],\"safety_notes\":[]}}\n"
     )
 
 
@@ -604,7 +638,7 @@ def build_next_action_prompt(
         "  \"reason\": \"\",\n"
         "  \"final_assessment\": {\n"
         "    \"scenario_matched\": true,\n"
-        "    \"confidence_score\": 0.0,\n"
+        "    \"confidence_score\": <number from 0.0 to 1.0 based on the observed evidence>,\n"
         "    \"matched_evidence\": [],\n"
         "    \"missing_evidence\": [],\n"
         "    \"safety_notes\": []\n"

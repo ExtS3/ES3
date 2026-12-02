@@ -12,6 +12,13 @@ import requests
 logger = logging.getLogger(__name__)
 
 
+class LLMCallError(RuntimeError):
+    """Ollama call failed (unreachable, timeout, HTTP error, bad response).
+
+    Subclasses RuntimeError so existing callers keep working; the dynamic agent catches
+    this type only, so unrelated RuntimeErrors are no longer reported as LLM outages."""
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(os.getenv(name, str(default)))
@@ -151,6 +158,10 @@ def call_ollama(messages: Any, **kwargs) -> dict[str, Any]:
     temperature = _env_float("LLM_TEMPERATURE", 0.1)
     num_predict = _env_int("LLM_MAX_TOKENS", 256)
     timeout_sec = _env_int("LLM_TIMEOUT", 300)
+    # Callers with their own deadline (the dynamic agent) can only shorten the wait.
+    caller_timeout = kwargs.get("timeout_sec")
+    if isinstance(caller_timeout, (int, float)) and caller_timeout > 0:
+        timeout_sec = max(1, min(timeout_sec, int(caller_timeout)))
     keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "5m")
 
     _log_prompt_diagnostics(
@@ -191,11 +202,11 @@ def call_ollama(messages: Any, **kwargs) -> dict[str, Any]:
     try:
         response = requests.post(local_url, json=payload, timeout=timeout_sec)
     except requests.exceptions.ConnectionError as exc:
-        raise RuntimeError("Ollama server is not reachable. Check: systemctl status ollama") from exc
+        raise LLMCallError("Ollama server is not reachable. Check: systemctl status ollama") from exc
     except requests.exceptions.Timeout as exc:
-        raise RuntimeError(f"Ollama request timed out after {timeout_sec}s") from exc
+        raise LLMCallError(f"Ollama request timed out after {timeout_sec}s") from exc
     except requests.exceptions.RequestException as exc:
-        raise RuntimeError(f"Failed to call Ollama API: {exc}") from exc
+        raise LLMCallError(f"Failed to call Ollama API: {exc}") from exc
 
     if response.status_code >= 400:
         body = ""
@@ -206,18 +217,18 @@ def call_ollama(messages: Any, **kwargs) -> dict[str, Any]:
 
         low = body.lower()
         if "not found" in low and "model" in low:
-            raise RuntimeError(f"Ollama model not found. Run: ollama pull {local_model}")
+            raise LLMCallError(f"Ollama model not found. Run: ollama pull {local_model}")
 
-        raise RuntimeError(f"Ollama API error ({response.status_code}): {body}")
+        raise LLMCallError(f"Ollama API error ({response.status_code}): {body}")
 
     try:
         data = response.json()
     except Exception as exc:
-        raise RuntimeError("Ollama API returned non-JSON response") from exc
+        raise LLMCallError("Ollama API returned non-JSON response") from exc
 
     content = data.get("message", {}).get("content")
     if not isinstance(content, str):
-        raise RuntimeError("Ollama API response missing message.content")
+        raise LLMCallError("Ollama API response missing message.content")
 
     is_json_like = content.strip().startswith("{") and content.strip().endswith("}")
     logger.info(

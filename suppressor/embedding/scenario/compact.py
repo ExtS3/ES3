@@ -478,6 +478,9 @@ def compact_agent_result(agent_result: dict) -> dict:
                 }
             )
         recent_actions = recent_actions[-8:]
+    agent_notes = agent_result.get("notes", [])
+    if not isinstance(agent_notes, list):
+        agent_notes = []
     return {
         "status": agent_result.get("status"),
         "final_assessment": agent_result.get("final_assessment", {}),
@@ -487,6 +490,10 @@ def compact_agent_result(agent_result: dict) -> dict:
         "error": agent_result.get("error"),
         "error_type": agent_result.get("error_type"),
         "dynamic_analysis_timeout": bool(agent_result.get("error_type") == "DynamicAnalysisTimeout"),
+        # Without these, a run that skipped the LLM loop looked identical to a full run
+        # in the compact output (status "ok", no trace of the skip).
+        "llm_loop_skipped": any("llm action loop skipped" in str(n) for n in agent_notes),
+        "notes": [str(n)[:200] for n in agent_notes[:10]],
     }
 
 

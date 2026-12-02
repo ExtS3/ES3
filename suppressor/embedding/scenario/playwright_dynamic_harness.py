@@ -62,6 +62,30 @@ def is_safe_target_url(url: str) -> bool:
     return host in _ALLOWED_HOSTS or host.endswith(".localhost")
 
 
+# Non-loopback traffic is sent to this proxy; nothing listens there, so it fails.
+def _dead_proxy_args() -> list[str]:
+    # Read at launch time so a value loaded from .env after import still applies.
+    proxy = os.getenv("DYNAMIC_HARNESS_BLOCK_PROXY", "").strip() or "http://127.0.0.1:9"
+    return [
+        f"--proxy-server={proxy}",
+        "--proxy-bypass-list=localhost;127.0.0.1",
+        # WebRTC UDP (STUN/TURN to raw IPs) does not go through --proxy-server. Without this,
+        # Chromium still gathered a UDP candidate; with it, none (checked locally).
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ]
+
+
+def _needs_no_sandbox() -> bool:
+    """--no-sandbox used to be unconditional, which drops Chromium's sandbox while running
+    malicious samples. Only add it where Chromium refuses to start otherwise (root on Linux,
+    e.g. inside Docker), or when DYNAMIC_HARNESS_NO_SANDBOX explicitly asks for it."""
+    explicit = os.getenv("DYNAMIC_HARNESS_NO_SANDBOX")
+    if explicit is not None and explicit.strip():
+        return explicit.strip().lower() in {"1", "true", "yes", "on"}
+    geteuid = getattr(os, "geteuid", None)
+    return platform.system() == "Linux" and callable(geteuid) and geteuid() == 0
+
+
 def is_allowed_request(url: str) -> bool:
     try:
         p = urlparse(url)
@@ -1371,8 +1395,12 @@ class PlaywrightDynamicHarness:
         args = [
             f"--disable-extensions-except={self._extension_root}",
             f"--load-extension={self._extension_root}",
-            "--no-sandbox",
+            *(["--no-sandbox"] if _needs_no_sandbox() else []),
             "--host-resolver-rules=MAP * 0.0.0.0, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+            # host-resolver-rules only covers hostnames: a sample connecting to a raw IP
+            # (fetch/WebSocket from the page or the extension service worker) still went out.
+            # Send everything except loopback to a closed local port so it fails instead.
+            *_dead_proxy_args(),
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-domain-reliability",
